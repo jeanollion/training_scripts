@@ -1,4 +1,5 @@
 import argparse
+import json
 import os, resource
 import shutil
 import sys
@@ -46,6 +47,180 @@ parser.add_argument("--strategy", default="", type=str, help="distributed traini
 parser.add_argument("--min_script_version", type=str, help="minimal script version")
 parser.add_argument("--mixed_precision", action="store_true", help="Mixed Precision (float16) training")
 parser.add_argument("--export_fp16", action="store_true", help="Export to float16 Precision")
+parser.add_argument("--hitl", action="store_true", help="human-in-the-loop training: continuous training on a training set that is updated by the annotation software (see dataset_iterator.hitl), and prediction serving")
+parser.add_argument("--hitl_exchange", type=str, help="human-in-the-loop: directory for prediction requests (default: <config_dir>/hitl/exchange)")
+
+def run_hitl(args, config, arch_conf, init_model_fun, weight_path, saved_model_path, load_weight_path, loss_parameters):
+    """Human-in-the-loop training: the training set is synchronized with the sample files exported by the annotation software,
+    training is performed epoch by epoch with constant learning rate (after warmup), and prediction requests are served between batches with the current weights."""
+    from dataset_iterator.hitl import HITLDatasetIO, PredictionServer, HITLControl, get_hitl_callback
+    hitl_dir = os.path.join(args.config_dir, "hitl")
+    with open(os.path.join(hitl_dir, "hitl_configuration.json")) as f:
+        h_conf = json.load(f)
+    exchange_dir = args.hitl_exchange if args.hitl_exchange is not None else os.path.join(hitl_dir, "exchange")
+    hitl_weight_path = os.path.join(hitl_dir, "hitl_weights.h5")
+    channel_names = h_conf["channel_names"]
+    classes_name = h_conf.get("classes_name", "classes")
+    n_classes = h_conf.get("n_classes", arch_conf.get("n_classes", 3))
+    if arch_conf.get("n_classes") != n_classes:
+        print(f"HITL: number of classes set to {n_classes} (architecture: {arch_conf.get('n_classes')})", flush=True)
+        arch_conf["n_classes"] = n_classes
+    arch_conf["n_inputs"] = len(channel_names)
+    steps = h_conf.get("steps_per_epoch", 50)
+    lr = h_conf.get("learning_rate", 2e-4)
+    warmup = h_conf.get("warmup_epochs", 2)
+    checkpoint_epochs = h_conf.get("checkpoint_epochs", 5)
+    workers = min(os.cpu_count(), h_conf.get("workers", 1))
+    ds_conf = config["dataset_list"][0]
+    data_aug_params = ds_conf.get("data_augmentation", {})
+    input_shape = config.get("dataset_parameters", {}).get("input_shape", [512, 512])
+    batch_size = config.get("dataset_parameters", {}).get("batch_size", 16)
+    tiling_parameters = ds_conf.get("tiling_parameters", None)
+    if tiling_parameters is not None:
+        tiling_parameters = dict(tiling_parameters)
+        tiling_parameters.pop("tile_overlap_fraction", None)
+        tiling_parameters["tile_shape"] = input_shape
+        n_tiles = h_conf.get("n_tiles", 2)
+        tiling_parameters["n_tiles"] = n_tiles
+        batch_size = max(1, batch_size // n_tiles)
+    else:  # training samples have heterogeneous shapes: tiling is required
+        tiling_parameters = {"tile_shape": input_shape, "n_tiles": h_conf.get("n_tiles", 2), "zoom_range": [1, 1], "zoom_probability": 0, "aspect_ratio_range": [1, 1], "random_stride": True}
+        batch_size = max(1, batch_size // tiling_parameters["n_tiles"])
+
+    dataset = HITLDatasetIO(os.path.join(hitl_dir, "samples"))
+    control = HITLControl(hitl_dir)
+    model = init_model_fun(**arch_conf)
+    resumed = False
+    if os.path.exists(hitl_weight_path):
+        try:
+            model.load_weights(hitl_weight_path)
+            resumed = True
+            print(f"HITL: weights loaded from {hitl_weight_path}", flush=True)
+        except Exception as e:
+            print(f"HITL: could not load previous weights: {e}", flush=True)
+    elif load_weight_path is not None:
+        model.load_weights(load_weight_path)
+        resumed = True
+        print(f"HITL: weights loaded from {load_weight_path}", flush=True)
+    optimizer = tf.keras.optimizers.Adam(lr)
+    server = PredictionServer(exchange_dir, model)
+    server.remove_specs()
+    if resumed:
+        server.write_specs()
+    callback = get_hitl_callback(server)
+
+    def get_scaling_generators():
+        scaling_parameters = data_aug_params.get("scaling_parameters", None)
+        scaling_parameters = ensure_multiplicity(len(channel_names), scaling_parameters) if scaling_parameters is not None else [{}] * len(channel_names)
+        gens = []
+        for i, sp in enumerate(scaling_parameters):
+            sp = dict(sp)
+            sp["dataset"] = dataset
+            sp["channel_name"] = channel_names[i]
+            gens.append(get_image_data_generator(scaling_parameters=sp))
+        return gens
+
+    def get_loss():
+        class_counts, bck_count = dataset.class_counts(classes_name, n_classes)
+        class_counts = np.maximum(class_counts, 1)
+        weights = np.power(np.mean(class_counts) / class_counts, loss_parameters.get("weight_power_law", 1))
+        print(f"HITL: class counts: {class_counts} weights: {weights}", flush=True)
+        return get_weighted_sparse_categorical_tempered_focal_loss(weights, dtype="float32", temperature=loss_parameters.get("temperature", 0), pseudo_huber=loss_parameters.get("pseudo_huber", 0), label_smoothing=loss_parameters.get("label_smoothing", 0), focal_weight=loss_parameters.get("focal_weight", 0)), weights
+
+    train_it, enq, gen, weights = None, None, None, None
+    epoch = 0
+    if resumed:  # resume epoch counter (learning rate warmup)
+        try:
+            with open(os.path.join(hitl_dir, "status.json")) as f:
+                epoch = int(json.load(f).get("epoch", 0))
+        except Exception:
+            pass
+    paused = False
+    state = "waiting"
+    last_loss = None
+    control.write_status(state=state, epoch=epoch, n_samples=0, dataset_version=-1)
+    print("HITL: started", flush=True)
+
+    def stop_enqueuer():
+        nonlocal enq
+        if enq is not None:
+            enq.stop()
+            enq = None
+
+    try:
+        while True:
+            command = control.get_command()
+            if command == "stop":
+                break
+            elif command == "pause":
+                paused = True
+            elif command == "resume":
+                paused = False
+            elif command == "export":
+                export_hitl_model(model, saved_model_path, arch_conf, init_model_fun)
+            changed = dataset.update()
+            if not dataset.enough_annotations() or paused:
+                new_state = "paused" if paused else "waiting"
+                if new_state != state or changed:
+                    state = new_state
+                    control.write_status(state=state, epoch=epoch, loss=last_loss, n_samples=dataset.sample_number(), dataset_version=dataset.version, n_predictions=server.n_predictions)
+                server.serve()
+                time.sleep(0.2)
+                continue
+            if changed or train_it is None:
+                stop_enqueuer()
+                if train_it is None:
+                    illumination_parameters = data_aug_params.get("illumination_parameters", None)
+                    train_it = pmt.get_iterator(dataset, scaling_data_generator=get_scaling_generators(),
+                                                illumination_data_generator=get_image_data_generator(illumination_parameters=illumination_parameters) if illumination_parameters is not None else None,
+                                                input_channel_keywords=channel_names, class_keyword=classes_name,
+                                                tiling_parameters=tiling_parameters, batch_size=batch_size, step_number=steps,
+                                                tridimensional_mode=len(input_shape) == 3, dtype="float32", shuffle=True,
+                                                elasticdeform_parameters=data_aug_params.get("elasticdeform_parameters", None))
+                else:
+                    train_it.refresh()
+                loss, new_weights = get_loss()
+                if weights is None or np.max(np.abs(np.log(new_weights / weights))) > np.log(1.2):  # recompile only if class weights changed significantly
+                    model.compile(optimizer=optimizer, loss=loss)
+                    weights = new_weights
+                if workers > 1:
+                    enq = OrderedEnqueuerCF(train_it, shuffle=True)
+                    enq.start(workers=workers, max_queue_size=max(3, min(steps, workers)))
+                    gen = enq.get()
+                else:
+                    gen = _infinite_generator(train_it)
+            cur_lr = lr * min(1., (epoch + 1) / (warmup + 1)) if warmup > 0 else lr
+            optimizer.learning_rate.assign(cur_lr)
+            state = "training"
+            control.write_status(state=state, epoch=epoch, loss=last_loss, learning_rate=cur_lr, n_samples=dataset.sample_number(), dataset_version=dataset.version, n_predictions=server.n_predictions)
+            hist = model.fit(gen, epochs=epoch + 1, initial_epoch=epoch, steps_per_epoch=steps, callbacks=[callback], verbose=2)
+            last_loss = float(hist.history["loss"][-1]) if "loss" in hist.history else None
+            epoch += 1
+            if not server.specs_written:
+                server.write_specs()
+                print("HITL: model available for prediction", flush=True)
+            if epoch % checkpoint_epochs == 0:
+                model.save_weights(hitl_weight_path)
+            server.serve()
+    finally:
+        stop_enqueuer()
+        model.save_weights(hitl_weight_path)
+        server.remove_specs()
+        control.write_status(state="stopped", epoch=epoch, loss=last_loss, n_samples=dataset.sample_number(), dataset_version=dataset.version, n_predictions=server.n_predictions)
+        print("HITL: stopped", flush=True)
+
+
+def _infinite_generator(iterator):
+    while True:
+        for i in range(len(iterator)):
+            yield iterator[i]
+        iterator.on_epoch_end()
+
+
+def export_hitl_model(model, saved_model_path, arch_conf, init_model_fun):
+    model.save(saved_model_path, include_optimizer=False, save_traces=True)
+    print(f"HITL: model exported to {saved_model_path}", flush=True)
+
 
 if __name__ == "__main__":
     args = parser.parse_args()
@@ -64,7 +239,7 @@ if __name__ == "__main__":
         print(f"Mixed precision policy= {mixed_precision.global_policy()}")
     RUN_TEST = args.test_data_augmentation or args.test_predict
     # get parameters
-    config = open_config_file(args.config_dir, RUN_TEST)
+    config = open_config_file(args.config_dir, RUN_TEST, check_datasets=not args.hitl) # in human-in-the-loop mode, the training set is provided by the annotation software
     t_p = config["training_parameters"]
     model_name = t_p["model_name"] + (f"_{args.model_idx}" if args.model_idx is not None else "")
     WEIGHT_PATH = os.path.join(args.config_dir,  model_name + ".h5")
@@ -172,6 +347,10 @@ if __name__ == "__main__":
         N_INPUTS = arch_conf["n_inputs"]
     assert arch_conf["n_inputs"] == N_INPUTS, f"Inconsistent input number between datasets ({N_INPUTS}) and model {arch_conf['n_inputs']}"
     print(f"Input Number: {N_INPUTS}")
+
+    if args.hitl:
+        run_hitl(args, config, arch_conf, init_model, WEIGHT_PATH, SAVED_MODEL_PATH, LOAD_WEIGHT_PATH, loss_parameters=config["training_parameters"].get("category_loss_parameters", {}))
+        sys.exit(0)
 
     if args.export_only:
         print(f"export only: init model with weights: {WEIGHT_PATH} (exist: {os.path.exists(WEIGHT_PATH)})")

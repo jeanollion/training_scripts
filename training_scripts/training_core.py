@@ -31,7 +31,7 @@ def set_to_iterator(iterator, function):
         function(iterator)
 
 
-def open_config_file(config_dir:str, test:bool):
+def open_config_file(config_dir:str, test:bool, check_datasets:bool=True):
     name = "test_configuration.json" if test else "training_configuration.json"
     config_path = os.path.join(config_dir, name)
     assert os.path.exists(config_path), f"configuration file not found in {config_dir}"
@@ -71,7 +71,7 @@ def open_config_file(config_dir:str, test:bool):
         ds = config["dataset_list"][i]
         if not os.path.isabs(ds["path"]):
             ds["path"] = os.path.join(config_dir, ds["path"])
-        assert os.path.exists(ds["path"]), f"dataset {ds['path']} not found"
+        assert not check_datasets or os.path.exists(ds["path"]), f"dataset {ds['path']} not found"
         if "keyword" in ds and len(ds["keyword"]) == 0:
             del ds["keyword"]
     return config
