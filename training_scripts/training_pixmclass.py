@@ -66,15 +66,22 @@ def run_hitl(args, config, arch_conf, init_model_fun, weight_path, saved_model_p
         print(f"HITL: number of classes set to {n_classes} (architecture: {arch_conf.get('n_classes')})", flush=True)
         arch_conf["n_classes"] = n_classes
     arch_conf["n_inputs"] = len(channel_names)
-    steps = h_conf.get("steps_per_epoch", 50)
-    lr = h_conf.get("learning_rate", 2e-4)
+    t_p = config.get("training_parameters", {})
+    ds_conf = config["dataset_list"][0]
+
+    def get_param(key, main_value):  # HITL parameters set to zero (or absent) take the value of the main training parameters
+        value = h_conf.get(key, 0)
+        return value if value is not None and value > 0 else main_value
+
+    steps = int(get_param("steps_per_epoch", args.step_number if args.step_number is not None else t_p.get("step_number", 200)))
+    lr = float(get_param("learning_rate", args.learning_rate if args.learning_rate is not None else t_p.get("learning_rate", 2e-4)))
+    workers = min(os.cpu_count(), int(get_param("workers", t_p.get("multiprocessing_workers", 1))))
+    batch_size = int(get_param("batch_size", ds_conf.get("batch_size", config.get("dataset_parameters", {}).get("batch_size", 16))))
     warmup = h_conf.get("warmup_epochs", 2)
     checkpoint_epochs = h_conf.get("checkpoint_epochs", 5)
-    workers = min(os.cpu_count(), h_conf.get("workers", 1))
-    ds_conf = config["dataset_list"][0]
+    print(f"HITL: steps per epoch: {steps}, learning rate: {lr}, batch size: {batch_size}, workers: {workers}", flush=True)
     data_aug_params = ds_conf.get("data_augmentation", {})
     input_shape = config.get("dataset_parameters", {}).get("input_shape", [512, 512])
-    batch_size = config.get("dataset_parameters", {}).get("batch_size", 16)
     tiling_parameters = ds_conf.get("tiling_parameters", None)
     if tiling_parameters is not None:
         tiling_parameters = dict(tiling_parameters)
