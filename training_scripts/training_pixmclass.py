@@ -67,7 +67,8 @@ def run_hitl(args, config, arch_conf, init_model_fun, weight_path, saved_model_p
         arch_conf["n_classes"] = n_classes
     arch_conf["n_inputs"] = len(channel_names)
     t_p = config.get("training_parameters", {})
-    ds_conf = config["dataset_list"][0]
+    ds_list = config.get("dataset_list") or []
+    ds_conf = ds_list[0] if len(ds_list) > 0 else config.get("dataset_parameters", {})  # the dataset list may be empty: the training set is made of the annotations
 
     def get_param(key, main_value):  # HITL parameters set to zero (or absent) take the value of the main training parameters
         value = h_conf.get(key, 0)
@@ -337,7 +338,7 @@ if __name__ == "__main__":
 
     def get_input_number(config):
         n = -1
-        for ds_conf in config["dataset_list"]:
+        for ds_conf in config.get("dataset_list") or []:
             channel_names = ds_conf.get("channel_name", "raw")
             cur_n = 1 if not isinstance(channel_names, (list, tuple)) else len(channel_names)
             if n<0:

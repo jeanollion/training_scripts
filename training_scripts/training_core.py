@@ -66,6 +66,8 @@ def open_config_file(config_dir:str, test:bool, check_datasets:bool=True):
                     tiling_parameters["zoom_range"] = 1
                     tiling_parameters["n_tiles"] = 1
     # copy global dataset parameters to individual datasets
+    if "dataset_list" not in config:
+        config["dataset_list"] = []
     for i in range(len(config["dataset_list"])):
         config["dataset_list"][i] = merge_dicts(config["dataset_list"][i], config["dataset_parameters"])
         ds = config["dataset_list"][i]
