@@ -334,33 +334,30 @@ if __name__ == "__main__":
             print("start training...", flush=True)
             if N_EPOCHS > START_EPOCH:
                 train_it.open()
+                # always go through the enqueuer, even with a single worker: iterators are not keras Sequences, and the validation / HSM callbacks need an enqueuer
                 if WORKERS > 1:
                     # check available shm:
                     shm = get_shm_info(verbose=2)
                     if shm is not None and shm[2] < 1:
                         print(f"Warning: available shared memory is low: {shm[2]:.2f}/{shm[0]:.2f}G, this can hamper multiprocessing", flush=True)
-                    #enq = tf.keras.utils.OrderedEnqueuer(train_it, use_multiprocessing=True, shuffle=True)
-                    enq = OrderedEnqueuerCF(train_it, shuffle=True) #, name="train_gen"
-                    if val_it is not None:
-                        val_enq = OrderedEnqueuerCF(val_it, shuffle=False, name="val", max_steps=VAL_STEP_NUMBER) #, name="test_gen"
-                        val_cb.set_enqueuer(val_enq, enq)
-                        val_enq.start(workers=WORKERS, max_queue_size=max(3, min(VAL_STEP_NUMBER, WORKERS)))
-                        val_gen = val_enq.get(block=False, name="val")
-                    else:
-                        val_gen = None
-                    enq.start(workers=WORKERS, max_queue_size=max(3, min(STEP_NUMBER, WORKERS)))
-                    gen = enq.get()
+                #enq = tf.keras.utils.OrderedEnqueuer(train_it, use_multiprocessing=True, shuffle=True)
+                enq = OrderedEnqueuerCF(train_it, shuffle=True) #, name="train_gen"
+                if val_it is not None:
+                    val_enq = OrderedEnqueuerCF(val_it, shuffle=False, name="val", max_steps=VAL_STEP_NUMBER) #, name="test_gen"
+                    val_cb.set_enqueuer(val_enq, enq)
+                    val_enq.start(workers=WORKERS, max_queue_size=max(3, min(VAL_STEP_NUMBER, WORKERS)))
+                    val_gen = val_enq.get(block=False, name="val")
                 else:
-                    gen = train_it
-                    val_gen = val_it
+                    val_gen = None
+                enq.start(workers=WORKERS, max_queue_size=max(3, min(STEP_NUMBER, WORKERS)))
+                gen = enq.get()
                 if val_cb is not None:
                     val_cb.initialize()
                 model.fit(gen, epochs=N_EPOCHS, initial_epoch=START_EPOCH, steps_per_epoch=STEP_NUMBER, validation_data=val_gen, callbacks=callbacks, validation_steps=VAL_STEP_NUMBER, validation_freq=VAL_FREQ)
-                if WORKERS > 1:
-                    print("stopping enqueuer", flush=True)
-                    enq.stop()
-                    if val_it is not None:
-                        val_enq.stop()
+                print("stopping enqueuer", flush=True)
+                enq.stop()
+                if val_it is not None:
+                    val_enq.stop()
                 print("end of training", flush=True)
             elif START_EPOCH > 0:
                 print("Start Epoch is greater than Epoch number.", flush=True)
