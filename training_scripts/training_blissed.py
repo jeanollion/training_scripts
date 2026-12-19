@@ -82,9 +82,26 @@ if __name__ == "__main__":
         NOISE_CORRELATION_RANGE = None
     PSF = DENOISING_PARAMETERS.get("psf", None)
     print(f"configuration file found. ")
-    print(f"Deconvolution: {'disabled' if PSF is None else ('model' if is_dict(PSF) else ('kernel' if is_list(PSF) else ('gaussian' if PSF>0 else 'trainable gaussian')))}")
+    POSITIVITY_PRIOR = DENOISING_PARAMETERS.get("positivity_prior", 0.)
+    POSITIVITY_MARGIN = DENOISING_PARAMETERS.get("positivity_margin", 0.)
+    NOISE_AC_ANALYTIC = DENOISING_PARAMETERS.get("noise_ac_analytic", False)
+    NOISE_AC_FULL_LAGS = DENOISING_PARAMETERS.get("noise_ac_full_lags", False)
+    NOISE_KERNEL_UNIT_ENERGY = DENOISING_PARAMETERS.get("noise_kernel_unit_energy", False)
+    NOISE_AC_DARK_CORRECTION = DENOISING_PARAMETERS.get("noise_ac_dark_correction", False)
+    NOISE_CLEAN_MODE = DENOISING_PARAMETERS.get("noise_clean_mode", "none").lower()  # none | band | flat
+    NOISE_BAND_CUTOFF = float(DENOISING_PARAMETERS.get("noise_band_cutoff", 0.))  # fraction of Nyquist; <= 0: from the PSF optics
+    if NOISE_CLEAN_MODE == "band" and NOISE_BAND_CUTOFF <= 0 and is_dict(PSF) and all(k in PSF for k in ["dxy", "wvl", "NA"]):
+        NOISE_BAND_CUTOFF = 4. * PSF["NA"] * PSF["dxy"] / PSF["wvl"]  # optical cutoff 2NA/wvl divided by Nyquist 1/(2 dxy)
+    NOISE_CLEAN_RAMP = DENOISING_PARAMETERS.get("noise_clean_ramp", None)  # [start_epoch, end_epoch]
+    if NOISE_CLEAN_RAMP is not None:  # epochs -> optimizer steps of this run
+        NOISE_CLEAN_RAMP = [max(0, int(e) - START_EPOCH) * STEP_NUMBER for e in NOISE_CLEAN_RAMP]
+    print(f"Deconvolution: {'disabled' if PSF is None else ((PSF.get('kind', 'trainable psf' if 'initial_sigma' in PSF else 'GL model')) if is_dict(PSF) else ('kernel' if is_list(PSF) else ('gaussian' if PSF>0 else 'trainable gaussian')))}")
+    if POSITIVITY_PRIOR > 0:
+        print(f"Positivity prior: {POSITIVITY_PRIOR} margin: {POSITIVITY_MARGIN}")
     if NOISE_CORRELATION_KERNEL is None:
         print(f"Noise Correlation Range: {'No correlation' if NOISE_CORRELATION_RANGE is None else NOISE_CORRELATION_RANGE}")
+        if NOISE_CORRELATION_RANGE is not None:
+            print(f"Noise autocorrelation fit: analytic={NOISE_AC_ANALYTIC} full_lags={NOISE_AC_FULL_LAGS} unit_energy={NOISE_KERNEL_UNIT_ENERGY} dark_correction={NOISE_AC_DARK_CORRECTION} signal_free={NOISE_CLEAN_MODE}" + (f" band_cutoff={NOISE_BAND_CUTOFF:.3f}" if NOISE_CLEAN_MODE == "band" else "") + (f" ramp_steps={NOISE_CLEAN_RAMP}" if NOISE_CLEAN_MODE != "none" else ""))
     else:
         print(f"Constant Noise Correlation: {NOISE_CORRELATION_KERNEL.shape}")
     def weighted_avg(a_b_count):
@@ -208,8 +225,10 @@ if __name__ == "__main__":
         if dnet_rev is not None:
             print(f"using dnet_rev")
         denoiser = BlindDenoiser(n_components, basename=MODEL_NAME, dnet=dnet, nnet_kwargs=nnet_args, dnet_rev=dnet_rev,
-                                 convolution=get_convolution(PSF), noise_correlation_kernel = NOISE_CORRELATION_KERNEL, renoise_correlation_range=NOISE_CORRELATION_RANGE, noise_conv_regularization=DENOISING_PARAMETERS.get("noise_conv_regularization", 0),
-                                 train_on_central_channel_only=False, dark_noise_sigma=dark_noise_sigma)
+                                 convolution=get_convolution(PSF), noise_correlation_kernel = NOISE_CORRELATION_KERNEL, renoise_correlation_range=NOISE_CORRELATION_RANGE,
+                                 train_on_central_channel_only=False, dark_noise_sigma=dark_noise_sigma,
+                                 positivity_prior=POSITIVITY_PRIOR, positivity_margin=POSITIVITY_MARGIN, noise_ac_analytic=NOISE_AC_ANALYTIC, noise_ac_full_lags=NOISE_AC_FULL_LAGS, noise_kernel_unit_energy=NOISE_KERNEL_UNIT_ENERGY,
+                                 noise_ac_dark_correction=NOISE_AC_DARK_CORRECTION, noise_clean_mode=NOISE_CLEAN_MODE, noise_band_cutoff=NOISE_BAND_CUTOFF, noise_clean_ramp=NOISE_CLEAN_RAMP)
         denoiser.flip_invariance_transpose = False
 
         if (args.export_only or args.compute_metrics or args.test_predict) and os.path.exists(WEIGHT_PATH):
