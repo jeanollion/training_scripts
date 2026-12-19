@@ -188,13 +188,14 @@ if __name__ == "__main__":
                 return train_iterator
 
         elif dataset_type == "EVAL":
-            if CONFIG["model_architecture"]["architecture_type"] == "UNetMultiFrame":
-                n_downsampling = len(CONFIG["model_architecture"]["encoder_settings"])
-            else:
-                n_downsampling = CONFIG["model_architecture"].get("n_downsampling", 3)
-            contraction_factor = 2**n_downsampling
+            contraction_factor = get_contraction_factor()
             return get_eval_iterator(dataset, noisy_channel=channel_name, group_keyword=group_keyword, n_frames=n_frames, contraction_factor=contraction_factor, memory_persistent=memory_persistent)
 
+
+    def get_contraction_factor():  # spatial size multiple required by dnet: 2 ** number of downsamplings
+        if CONFIG["model_architecture"]["architecture_type"] == "UNetMultiFrame":
+            return 2 ** len(CONFIG["model_architecture"]["encoder_settings"])
+        return 2 ** CONFIG["model_architecture"].get("n_downsampling", 3)
 
     def init_model():
         arch_args = copy.deepcopy(CONFIG["model_architecture"])
@@ -228,7 +229,8 @@ if __name__ == "__main__":
                                  convolution=get_convolution(PSF), noise_correlation_kernel = NOISE_CORRELATION_KERNEL, renoise_correlation_range=NOISE_CORRELATION_RANGE,
                                  train_on_central_channel_only=False, dark_noise_sigma=dark_noise_sigma,
                                  positivity_prior=POSITIVITY_PRIOR, positivity_margin=POSITIVITY_MARGIN, noise_ac_analytic=NOISE_AC_ANALYTIC, noise_ac_full_lags=NOISE_AC_FULL_LAGS, noise_kernel_unit_energy=NOISE_KERNEL_UNIT_ENERGY,
-                                 noise_ac_dark_correction=NOISE_AC_DARK_CORRECTION, noise_clean_mode=NOISE_CLEAN_MODE, noise_band_cutoff=NOISE_BAND_CUTOFF, noise_clean_ramp=NOISE_CLEAN_RAMP)
+                                 noise_ac_dark_correction=NOISE_AC_DARK_CORRECTION, noise_clean_mode=NOISE_CLEAN_MODE, noise_band_cutoff=NOISE_BAND_CUTOFF, noise_clean_ramp=NOISE_CLEAN_RAMP,
+                                 size_multiple=get_contraction_factor())
         denoiser.flip_invariance_transpose = False
 
         if (args.export_only or args.compute_metrics or args.test_predict) and os.path.exists(WEIGHT_PATH):
