@@ -13,16 +13,17 @@ from dataset_iterator.datasetIO import MemoryIO
 from dataset_iterator import extract_tile_random_zoom_function
 from dataset_iterator.utils import transpose_list, is_list, is_keras_3, get_tf_version, is_dict
 from dataset_iterator.helpers import get_channel_number
-from ssnb_denoising.datasets import get_center_scale
-from ssnb_denoising.training import train_denoiser, get_train_iterator, get_collapse_test_iterator
-from ssnb_denoising.datasets.evaluation import get_eval_iterator, evaluate_model, get_scaling_fun
-from ssnb_denoising.models import get_dnet, get_dnet_multiframe, get_convolution, BlindDenoiser
-from ssnb_denoising.models.dnet_n2n import get_dnet_n2n
+from blissed.datasets import get_center_scale
+from blissed.datasets.noise_estimation import estimate_dark_noise, read_dataset_images
+from blissed.training import train_denoiser, get_train_iterator, get_collapse_test_iterator
+from blissed.datasets.evaluation import get_eval_iterator, evaluate_model, get_scaling_fun
+from blissed.models import get_dnet, get_dnet_multiframe, get_convolution, BlindDenoiser
+from blissed.models.dnet_n2n import get_dnet_n2n
 from training_core import open_config_file, get_iterator, should_load_dataset_in_shm, check_requirements, \
     compare_versions, print_requirement_error
 
 __VERSION__ = '1.0.3'
-__REQUIRES__ = ["dataset_iterator>=0.5.1", "ssnb_denoising>=0.0.1" ]
+__REQUIRES__ = ["dataset_iterator>=0.5.1", "BliSSeD>=0.0.1" ]
 
 parser = argparse.ArgumentParser()
 parser.add_argument("config_dir", type=str, help="directory containing the configuration file")
@@ -50,7 +51,7 @@ if __name__ == "__main__":
                   flush=True)
             print_requirement_error()
             sys.exit(1)
-    print(  f"Script version: {__VERSION__}; dataset_iterator version: {version('dataset_iterator')}; BliSSeD version: {version('ssnb_denoising')}")
+    print(  f"Script version: {__VERSION__}; dataset_iterator version: {version('dataset_iterator')}; BliSSeD version: {version('BliSSeD')}")
 
     # get parameters
     CONFIG = open_config_file(args.config_dir, args.test_data_augmentation or args.test_predict)
@@ -82,8 +83,6 @@ if __name__ == "__main__":
         NOISE_CORRELATION_RANGE = None
     PSF = DENOISING_PARAMETERS.get("psf", None)
     print(f"configuration file found. ")
-    POSITIVITY_PRIOR = DENOISING_PARAMETERS.get("positivity_prior", 0.)
-    POSITIVITY_MARGIN = DENOISING_PARAMETERS.get("positivity_margin", 0.)
     NOISE_AC_ANALYTIC = DENOISING_PARAMETERS.get("noise_ac_analytic", False)
     NOISE_AC_FULL_LAGS = DENOISING_PARAMETERS.get("noise_ac_full_lags", False)
     NOISE_KERNEL_UNIT_ENERGY = DENOISING_PARAMETERS.get("noise_kernel_unit_energy", False)
@@ -96,8 +95,6 @@ if __name__ == "__main__":
     if NOISE_CLEAN_RAMP is not None:  # epochs -> optimizer steps of this run
         NOISE_CLEAN_RAMP = [max(0, int(e) - START_EPOCH) * STEP_NUMBER for e in NOISE_CLEAN_RAMP]
     print(f"Deconvolution: {'disabled' if PSF is None else ((PSF.get('kind', 'trainable psf' if 'initial_sigma' in PSF else 'GL model')) if is_dict(PSF) else ('kernel' if is_list(PSF) else ('gaussian' if PSF>0 else 'trainable gaussian')))}")
-    if POSITIVITY_PRIOR > 0:
-        print(f"Positivity prior: {POSITIVITY_PRIOR} margin: {POSITIVITY_MARGIN}")
     if NOISE_CORRELATION_KERNEL is None:
         print(f"Noise Correlation Range: {'No correlation' if NOISE_CORRELATION_RANGE is None else NOISE_CORRELATION_RANGE}")
         if NOISE_CORRELATION_RANGE is not None:
@@ -197,6 +194,27 @@ if __name__ == "__main__":
             return 2 ** len(CONFIG["model_architecture"]["encoder_settings"])
         return 2 ** CONFIG["model_architecture"].get("n_downsampling", 3)
 
+    def get_estimated_dark_noise_sigma(camera_offset, scale, fallback):
+        """initial dark noise sigma (normalized units) from the photon transfer curve of the TRAIN datasets (raw values).
+        camera_offset None (unknown): half the noise standard deviation of the darkest patches (bounds: 0 to that noise)"""
+        images = [read_dataset_images(ds_conf["path"], ds_conf.get("channel_name", "raw"), ds_conf.get("keyword", None), max_images=20) for ds_conf in CONFIG["dataset_list"] if ds_conf.get("type", "TRAIN") == "TRAIN" and isinstance(ds_conf.get("path", None), str)]
+        if len(images) == 0:
+            print(f"Dark noise estimation: no TRAIN dataset file, using Dark Noise Sigma = {fallback}", flush=True)
+            return fallback
+        res = estimate_dark_noise(images, offset=camera_offset)
+        sigma = res["sigma"] / scale
+        fit_desc = f"photon transfer curve V = slope * mean + intercept on 8x8 patches, patch means {res['mean_range'][0]:.1f}-{res['mean_range'][1]:.1f}: slope (gain) = {res['slope']:.3f}"
+        if camera_offset is None:
+            print(f"Dark noise estimation (camera offset unknown; {fit_desc}): noise variance of the darkest patches = {res['variance_darkest']:.2f}, "
+                  f"read noise sigma between 0 and {res['sigma_high']:.2f} raw units, starting value = half = {res['sigma']:.2f} raw units = {sigma:.4f} normalized units (scale {scale:.2f})", flush=True)
+        else:
+            print(f"Dark noise estimation ({fit_desc}): read noise variance at camera offset {camera_offset} = {res['variance_at_offset']:.2f}, "
+                  f"read noise sigma = {res['sigma']:.2f} raw units ({res['sigma_low']:.2f} - {res['sigma_high']:.2f} for offset -/+ 2) = {sigma:.4f} normalized units (scale {scale:.2f})", flush=True)
+        if sigma <= 0:
+            print(f"Dark noise estimation: estimated read noise variance <= 0 (camera offset too low?), using Dark Noise Sigma = {fallback}", flush=True)
+            return fallback
+        return sigma
+
     def init_model():
         arch_args = copy.deepcopy(CONFIG["model_architecture"])
         n_frames = arch_args.pop("n_frames", 0)
@@ -204,11 +222,17 @@ if __name__ == "__main__":
             raise ValueError("multiple frame is incompatible with multichannel dataset")
         n_components = arch_args.pop("n_components", 3 if RENOISE_TRAINING else 1)
         dark_noise_sigma = arch_args.pop("dark_noise_sigma", 0)
+        dark_noise_estimate = arch_args.pop("dark_noise_estimate", False)
+        camera_offset = arch_args.pop("camera_offset", None) # None: unknown offset
+        if dark_noise_estimate and not args.export_only and not args.test_predict and not args.test_data_augmentation and not args.compute_metrics:
+            dark_noise_sigma = get_estimated_dark_noise_sigma(camera_offset, CENTER_SCALE[1], dark_noise_sigma)
         arch_type = arch_args.pop("architecture_type", "unetmultiframe").lower()
         nnet_args = arch_args.pop("nnet_parameters", {})
+        defocus_planes = int(PSF.get("defocus_planes", 1)) if is_dict(PSF) else 1  # Gibson-Lanni defocus per spot: the plane logits are a second output of dnet
+        assert defocus_planes == 1 or arch_type == "unetmultiframe", "defocus planes (defocus per spot) require architecture_type unetmultiframe"
         if arch_type=="unetmultiframe":
             arch_args.pop("l2_reg", 0)
-            dnet = get_dnet_multiframe(n_channels=CHANNEL_NUMBER if CHANNEL_NUMBER>1 else 2 * n_frames + 1, **arch_args)
+            dnet = get_dnet_multiframe(n_channels=CHANNEL_NUMBER if CHANNEL_NUMBER>1 else 2 * n_frames + 1, aux_output_channels=defocus_planes if defocus_planes > 1 else 0, **arch_args)
             dnet_rev = None if not MOVIE_TRAINING else get_dnet_multiframe(n_channels=CHANNEL_NUMBER if CHANNEL_NUMBER > 1 else 2 * n_frames + 1, name="dnet_multiframe_rev", **arch_args)
         elif arch_type=="unet":
             n_filters = arch_args.get("filters", 96)
@@ -228,7 +252,7 @@ if __name__ == "__main__":
         denoiser = BlindDenoiser(n_components, basename=MODEL_NAME, dnet=dnet, nnet_kwargs=nnet_args, dnet_rev=dnet_rev,
                                  convolution=get_convolution(PSF), noise_correlation_kernel = NOISE_CORRELATION_KERNEL, renoise_correlation_range=NOISE_CORRELATION_RANGE,
                                  train_on_central_channel_only=False, dark_noise_sigma=dark_noise_sigma,
-                                 positivity_prior=POSITIVITY_PRIOR, positivity_margin=POSITIVITY_MARGIN, noise_ac_analytic=NOISE_AC_ANALYTIC, noise_ac_full_lags=NOISE_AC_FULL_LAGS, noise_kernel_unit_energy=NOISE_KERNEL_UNIT_ENERGY,
+                                 noise_ac_analytic=NOISE_AC_ANALYTIC, noise_ac_full_lags=NOISE_AC_FULL_LAGS, noise_kernel_unit_energy=NOISE_KERNEL_UNIT_ENERGY,
                                  noise_ac_dark_correction=NOISE_AC_DARK_CORRECTION, noise_clean_mode=NOISE_CLEAN_MODE, noise_band_cutoff=NOISE_BAND_CUTOFF, noise_clean_ramp=NOISE_CLEAN_RAMP,
                                  size_multiple=get_contraction_factor())
         denoiser.flip_invariance_transpose = False
@@ -341,10 +365,13 @@ if __name__ == "__main__":
             denoiser = init_model()
             denoised = denoiser.predict_denoised(scale_f(input), training=False, post_process=True)
             denoised = scale_rev_f(denoised)
+            defocus_map = denoiser.predict_defocus_map(scale_f(input))  # None unless the PSF has defocus planes
             with h5py.File(file_path, mode='w') as h5pyFile:
                 transpose = lambda im : np.transpose(im, [0, 3, 1, 2] if CHANNEL_NUMBER>1 else [3, 0, 1, 2])
                 h5pyFile.create_dataset(f"data_aug/batch_idx{idx}/noisy", data=transpose(input))
                 h5pyFile.create_dataset(f"data_aug/batch_idx{idx}/denoised", data=transpose(denoised))
+                if defocus_map is not None:  # mean defocus offset (microns) relative to the learned defocus
+                    h5pyFile.create_dataset(f"data_aug/batch_idx{idx}/defocus_map", data=transpose(np.asarray(defocus_map)))
                 if is_eval_it:
                     h5pyFile.create_dataset(f"data_aug/batch_idx{idx}/groundTruth", data=transpose(true))
             if is_eval_it:

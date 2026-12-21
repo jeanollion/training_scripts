@@ -4,8 +4,8 @@ RUN pip install --upgrade h5py==3.11.0
 RUN pip install MicroscPSF-Py
 COPY dataset_iterator /dataset_iterator
 RUN pip install /dataset_iterator
-COPY ssnb_denoising /ssnb_denoising
-RUN pip install /ssnb_denoising
+COPY blissed /blissed
+RUN pip install /blissed
 COPY training_scripts/training_scripts/training_core.py /training_core.py
 COPY training_scripts/training_scripts/training_blissed.py /train.py
 RUN chmod a+r /training_core.py
